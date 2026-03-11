@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live2D</title>
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 20%, #d8fbf1 0%, #f9fdfc 55%, #ffffff 100%);
+      touch-action: none;
+    }
+
+    #stage {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<script>
+  const PAGE_VERSION = "2026-03-11-v10-smaller";
+  const SCRIPT_SOURCES = {
+    pixi: [
+      "https://cdn.jsdelivr.net/npm/pixi.js@6.5.8/dist/browser/pixi.min.js",
+      "/vendor/pixi.min.js"
+    ],
+    cubismCore: [
+      "https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js",
+      "/vendor/live2dcubismcore.min.js"
+    ],
+    cubism4: [
+      "https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js",
+      "/vendor/cubism4.min.js"
+    ]
+  };
+
+  const MODEL_PATH_CANDIDATES = [
+    "./model/mao_pro.model3.json",
+    "model/mao_pro.model3.json",
+    "/model/mao_pro.model3.json"
+  ];
+
+  let app = null;
+  let model = null;
+  let canvas = null;
+
+  function post(message) {
+    try {
+      if (window.Live2DLog && typeof window.Live2DLog.postMessage === "function") {
+        window.Live2DLog.postMessage(String(message));
+      }
+    } catch (_) {}
+    console.log("[Live2D]", message);
+  }
+
+  async function loadScript(name, candidates) {
+    let lastError = null;
+    for (const src of candidates) {
+      try {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = src;
+          script.async = false;
+          script.onload = () => resolve();
+          script.onerror = () => reject(new Error("script load error"));
+          document.head.appendChild(script);
+        });
+        post(`SCRIPT_OK: ${name} <- ${src}`);
+        return src;
+      } catch (err) {
+        lastError = err;
+        post(`SCRIPT_FAIL: ${name} <- ${src} -> ${err?.message || err}`);
+      }
+    }
+    throw new Error(`script ${name} load failed: ${lastError?.message || lastError || "unknown"}`);
+  }
+
+  async function ensureRuntimeLoaded() {
+    await loadScript("pixi", SCRIPT_SOURCES.pixi);
+    await loadScript("cubismCore", SCRIPT_SOURCES.cubismCore);
+    await loadScript("cubism4", SCRIPT_SOURCES.cubism4);
+
+    const globalCore = window.Live2DCubismCore || globalThis.Live2DCubismCore;
+    const globalPixi = window.PIXI || globalThis.PIXI;
+    post(`GLOBALS: PIXI=${typeof globalPixi}, CubismCore=${typeof globalCore}`);
+    if (!window.Live2DCubismCore && globalCore) {
+      window.Live2DCubismCore = globalCore;
+    }
+    if (!window.PIXI && globalPixi) {
+      window.PIXI = globalPixi;
+    }
+  }
+
+  function fitModel() {
+    if (!model) {
+      return;
+    }
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    model.scale.set(1);
+    const bounds = model.getLocalBounds();
+    const modelWidth = bounds.width || 900;
+    const modelHeight = bounds.height || 1400;
+
+    // Keep the character inside the screen with a little margin.
+    const widthScale = (w * 0.30) / modelWidth;
+    const heightScale = (h * 0.42) / modelHeight;
+    const autoScale = Math.min(widthScale, heightScale);
+    const scale = Math.max(0.07, Math.min(autoScale * 0.74, 0.20));
+    model.scale.set(scale);
+    model.anchor.set(0.5, 1.0);
+    model.x = w * 0.5;
+    model.y = h * 0.995;
+  }
+
+  function getMotionGroups() {
+    const definitions = model?.internalModel?.motionManager?.definitions || {};
+    return Object.keys(definitions).filter((group) => {
+      const list = definitions[group];
+      return Array.isArray(list) && list.length > 0;
+    });
+  }
+
+  function live2dPlayMotion() {
+    if (!model) {
+      return;
+    }
+    try {
+      const groups = getMotionGroups();
+      if (groups.length === 0) {
+        return;
+      }
+      const group = groups[Math.floor(Math.random() * groups.length)];
+      const definitions = model.internalModel.motionManager.definitions[group];
+      const index = Math.floor(Math.random() * definitions.length);
+      model.motion(group, index, 3);
+    } catch (err) {
+      post(`ERROR: motion failed - ${err?.message || err}`);
+    }
+  }
+
+  function live2dRandomExpression() {
+    if (!model) {
+      return;
+    }
+    try {
+      const expressionManager = model?.internalModel?.motionManager?.expressionManager;
+      const definitions = expressionManager?.definitions || [];
+      if (!Array.isArray(definitions) || definitions.length === 0) {
+        return;
+      }
+      const index = Math.floor(Math.random() * definitions.length);
+      expressionManager.setExpression(index);
+    } catch (err) {
+      post(`ERROR: expression failed - ${err?.message || err}`);
+    }
+  }
+
+  function live2dResetView() {
+    fitModel();
+    if (model) {
+      model.rotation = 0;
+    }
+  }
+
+  function bindInteraction() {
+    canvas.addEventListener("pointerdown", () => {
+      live2dPlayMotion();
+      live2dRandomExpression();
+    });
+
+    canvas.addEventListener("pointermove", (event) => {
+      if (!model || typeof model.focus !== "function") {
+        return;
+      }
+      const x = (event.clientX / window.innerWidth) * 2 - 1;
+      const y = (event.clientY / window.innerHeight) * 2 - 1;
+      model.focus(x, -y);
+    });
+  }
+
+  async function createModelWithFallback(Live2DModelClass) {
+    let lastError = null;
+    post(`PAGE_VERSION: ${PAGE_VERSION}`);
+    post(`CANDIDATES: ${MODEL_PATH_CANDIDATES.join(" | ")}`);
+
+    for (const candidate of MODEL_PATH_CANDIDATES) {
+      try {
+        const loadedModel = await Live2DModelClass.from(candidate, { autoInteract: false });
+        post(`MODEL_PATH_OK: ${candidate}`);
+        return loadedModel;
+      } catch (err) {
+        lastError = err;
+        post(`MODEL_PATH_FAIL: ${candidate} -> ${err?.message || err}`);
+      }
+    }
+    throw new Error(`No model path is accessible: ${lastError?.message || lastError || "unknown"}`);
+  }
+
+  async function boot() {
+    try {
+      post(`PAGE_VERSION: ${PAGE_VERSION}`);
+      await ensureRuntimeLoaded();
+
+      const live2dNamespace = window.PIXI?.live2d;
+      const Live2DModelClass = live2dNamespace?.Live2DModel || live2dNamespace?.Model;
+      if (!Live2DModelClass || typeof Live2DModelClass.from !== "function") {
+        const keys = live2dNamespace ? Object.keys(live2dNamespace).join(", ") : "(empty)";
+        throw new Error(`Live2DModel API unavailable, namespace keys: ${keys}`);
+      }
+
+      canvas = document.getElementById("stage");
+      app = new PIXI.Application({
+        view: canvas,
+        resizeTo: window,
+        autoStart: true,
+        autoDensity: true,
+        resolution: Math.min(window.devicePixelRatio || 1, 3),
+        antialias: true,
+        backgroundAlpha: 0
+      });
+
+      model = await createModelWithFallback(Live2DModelClass);
+      app.stage.addChild(model);
+      fitModel();
+      bindInteraction();
+      window.addEventListener("resize", fitModel);
+
+      post("READY");
+    } catch (err) {
+      post(`ERROR: Live2D init failed - ${err?.message || err}`);
+    }
+  }
+
+  window.live2dPlayMotion = live2dPlayMotion;
+  window.live2dRandomExpression = live2dRandomExpression;
+  window.live2dResetView = live2dResetView;
+
+  boot();
+</script>
+</body>
+</html>

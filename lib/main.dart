@@ -1,4 +1,11 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 void main() {
   runApp(const MyApp());
@@ -7,116 +14,326 @@ void main() {
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
+      title: 'Flutter Live2D Demo',
       theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      home: const Live2dHomePage(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class Live2dHomePage extends StatefulWidget {
+  const Live2dHomePage({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<Live2dHomePage> createState() => _Live2dHomePageState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _Live2dHomePageState extends State<Live2dHomePage> {
+  final _assetServer = _LocalAssetServer(root: 'assets/live2d');
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
-    });
+  WebViewController? _webViewController;
+  String? _errorMessage;
+  bool _pageLoaded = false;
+  bool _modelReady = false;
+
+  bool get _isWebViewSupported {
+    return !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.macOS);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isWebViewSupported) {
+      _initWebView();
+    } else {
+      _errorMessage = '当前平台不支持 WebView Live2D 示例，请在 Android/iOS/macOS 运行。';
+    }
+  }
+
+  Future<void> _initWebView() async {
+    final controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(Colors.transparent)
+      ..addJavaScriptChannel('Live2DLog', onMessageReceived: _handleJsMessage)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onPageFinished: (_) {
+            if (!mounted) {
+              return;
+            }
+            setState(() {
+              _pageLoaded = true;
+            });
+          },
+          onWebResourceError: (error) {
+            if (!mounted) {
+              return;
+            }
+            setState(() {
+              _errorMessage = 'WebView 资源加载失败：${error.description}';
+            });
+          },
+        ),
+      );
+
+    try {
+      final platformController = controller.platform;
+      if (platformController is AndroidWebViewController) {
+        await platformController.setAllowFileAccess(true);
+      }
+
+      final url = await _assetServer.start();
+      await controller.loadRequest(url);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _webViewController = controller;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _errorMessage = '加载 Live2D 页面失败：$e';
+      });
+    }
+  }
+
+  void _handleJsMessage(JavaScriptMessage message) {
+    final rawMessage = message.message;
+    debugPrint('Live2DLog: $rawMessage');
+
+    if (!mounted) {
+      return;
+    }
+
+    if (rawMessage == 'READY') {
+      setState(() {
+        _modelReady = true;
+        _errorMessage = null;
+      });
+      return;
+    }
+
+    if (rawMessage.startsWith('ERROR:')) {
+      setState(() {
+        _errorMessage = rawMessage.replaceFirst('ERROR:', '').trim();
+      });
+    }
+  }
+
+  Future<void> _runJs(String script) async {
+    final controller = _webViewController;
+    if (controller == null) {
+      return;
+    }
+
+    try {
+      await controller.runJavaScript(script);
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _errorMessage = '交互执行失败：$e';
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_assetServer.stop());
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final modelLoading = _pageLoaded && !_modelReady && _errorMessage == null;
+    final hasWebView = _webViewController != null;
+
     return Scaffold(
-      appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
-          children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+      appBar: AppBar(title: const Text('Live2D 交互示例')),
+      body: Column(
+        children: [
+          Expanded(
+            child: Container(
+              color: const Color(0xFFF3FCFA),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (hasWebView)
+                    WebViewWidget(controller: _webViewController!),
+                  if (!hasWebView && _errorMessage == null)
+                    const Center(child: CircularProgressIndicator()),
+                  if (modelLoading)
+                    const Align(
+                      alignment: Alignment.topCenter,
+                      child: Padding(
+                        padding: EdgeInsets.only(top: 20),
+                        child: Chip(label: Text('模型加载中...')),
+                      ),
+                    ),
+                  if (_errorMessage != null)
+                    Center(
+                      child: Container(
+                        margin: const EdgeInsets.all(20),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.red.shade200),
+                        ),
+                        child: Text(
+                          _errorMessage!,
+                          style: const TextStyle(color: Colors.black87),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ],
-        ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: _modelReady
+                          ? () => _runJs(
+                              'window.live2dPlayMotion && window.live2dPlayMotion();',
+                            )
+                          : null,
+                      child: const Text('动作'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: _modelReady
+                          ? () => _runJs(
+                              'window.live2dRandomExpression && window.live2dRandomExpression();',
+                            )
+                          : null,
+                      child: const Text('表情'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: _modelReady
+                          ? () => _runJs(
+                              'window.live2dResetView && window.live2dResetView();',
+                            )
+                          : null,
+                      child: const Text('重置'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
+  }
+}
+
+class _LocalAssetServer {
+  _LocalAssetServer({required this.root});
+
+  final String root;
+  HttpServer? _server;
+
+  Future<Uri> start() async {
+    if (_server != null) {
+      return Uri.parse(
+        'http://${_server!.address.address}:${_server!.port}/index.html',
+      );
+    }
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _server = server;
+    unawaited(
+      server.forEach((request) async {
+        await _handleRequest(request);
+      }),
+    );
+
+    return Uri.parse(
+      'http://${server.address.address}:${server.port}/index.html',
+    );
+  }
+
+  Future<void> stop() async {
+    final server = _server;
+    _server = null;
+    if (server != null) {
+      await server.close(force: true);
+    }
+  }
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    final normalizedPath = request.uri.path == '/'
+        ? '/index.html'
+        : request.uri.path;
+    if (normalizedPath.contains('..')) {
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+
+    final assetPath = '$root$normalizedPath';
+    try {
+      final byteData = await rootBundle.load(assetPath);
+      final bytes = byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
+
+      request.response.headers.contentType = _contentType(normalizedPath);
+      request.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      request.response.add(bytes);
+      await request.response.close();
+    } catch (_) {
+      request.response.statusCode = HttpStatus.notFound;
+      request.response.write('Not Found: $assetPath');
+      await request.response.close();
+    }
+  }
+
+  ContentType _contentType(String path) {
+    final lower = path.toLowerCase();
+    if (lower.endsWith('.html')) {
+      return ContentType('text', 'html', charset: 'utf-8');
+    }
+    if (lower.endsWith('.js')) {
+      return ContentType('application', 'javascript', charset: 'utf-8');
+    }
+    if (lower.endsWith('.json')) {
+      return ContentType('application', 'json', charset: 'utf-8');
+    }
+    if (lower.endsWith('.png')) {
+      return ContentType('image', 'png');
+    }
+    if (lower.endsWith('.moc3')) {
+      return ContentType('application', 'octet-stream');
+    }
+    if (lower.endsWith('.motion3.json') || lower.endsWith('.exp3.json')) {
+      return ContentType('application', 'json', charset: 'utf-8');
+    }
+    return ContentType('application', 'octet-stream');
   }
 }
